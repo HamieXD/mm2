@@ -1,0 +1,449 @@
+--[[
+    Pasted text(18) — Murder Mystery 2
+    High-confidence behavioral reconstruction / audit version
+
+    IMPORTANT
+    - This file is intentionally separate from Iron Soul Dungeon.
+    - It reconstructs observable behavior; it is not byte-for-byte original source.
+    - Original local names, comments, and exact expressions were destroyed by the VM.
+    - The exact coin movement/touch implementation remains unresolved without a live MM2 map.
+]]
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local TeleportService = game:GetService("TeleportService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local VirtualUser = game:GetService("VirtualUser")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local GameplayRemotes = Remotes:WaitForChild("Gameplay")
+local ShopRemotes = Remotes:WaitForChild("Shop")
+
+local CoinCollected = GameplayRemotes:WaitForChild("CoinCollected")
+local VictoryScreen = GameplayRemotes:WaitForChild("VictoryScreen")
+local RoundStart = GameplayRemotes:WaitForChild("RoundStart")
+local KillEvent = GameplayRemotes:WaitForChild("KillEvent")
+local OpenCrate = ShopRemotes:WaitForChild("OpenCrate")
+
+local EVENT_BOX_NAME = "Summer2026Box"
+local EVENT_BOX_TYPE = "MysteryBox"
+local EVENT_KEY_NAME = "SummerKey2026"
+
+local state = {
+    roundActive = false,
+    collectorThread = nil,
+    targetSelection = nil,
+    currentMap = nil,
+    collected = 0,
+    rapidDeathCount = 0,
+    lastSpawnAt = os.clock(),
+    teleporting = false,
+}
+
+local function getCharacter()
+    return LocalPlayer.Character
+end
+
+local function getRoot()
+    local character = getCharacter()
+    return character and character:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHumanoid()
+    local character = getCharacter()
+    return character and character:FindFirstChildOfClass("Humanoid")
+end
+
+local function getGun()
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    local character = getCharacter()
+
+    return (backpack and backpack:FindFirstChild("Gun"))
+        or (character and character:FindFirstChild("Gun"))
+end
+
+local function parseNumber(text)
+    if type(text) ~= "string" then
+        return 0
+    end
+
+    local normalized = text:gsub(",", "")
+    return tonumber(normalized:match("%d+")) or 0
+end
+
+local function readShopCurrency()
+    local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+    local crossPlatform = playerGui and playerGui:FindFirstChild("CrossPlatform")
+    local shop = crossPlatform and crossPlatform:FindFirstChild("Shop")
+    local medium = shop and shop:FindFirstChild("Medium")
+    local title = medium and medium:FindFirstChild("Title")
+
+    local coins = title and title:FindFirstChild("Coins")
+    local gems = title and title:FindFirstChild("Gems")
+
+    local coinContainer = coins and coins:FindFirstChild("Container")
+    local gemContainer = gems and gems:FindFirstChild("Container")
+
+    local coinAmount = coinContainer and coinContainer:FindFirstChild("Amount")
+    local gemAmount = gemContainer and gemContainer:FindFirstChild("Amount")
+
+    return {
+        Coins = parseNumber(coinAmount and coinAmount.Text),
+        Gems = parseNumber(gemAmount and gemAmount.Text),
+    }
+end
+
+local function openSummerBox()
+    local ok, result = pcall(function()
+        return OpenCrate:InvokeServer(
+            EVENT_BOX_NAME,
+            EVENT_BOX_TYPE,
+            EVENT_KEY_NAME
+        )
+    end)
+
+    if ok then
+        print("[Alu_X] Opened Summer Box, got item:", result)
+        return result
+    end
+
+    warn("[Alu_X] OpenCrate failed:", result)
+    return nil
+end
+
+local function findCurrentMap()
+    for _, object in ipairs(workspace:GetChildren()) do
+        if object:IsA("Model") and object:FindFirstChild("CoinContainer") then
+            return object
+        end
+    end
+
+    return nil
+end
+
+local function resolveCoinPart(coin)
+    if not coin or not coin:FindFirstChild("TouchInterest") then
+        return nil
+    end
+
+    local visual = coin:FindFirstChild("CoinVisual")
+    local mainCoin = visual and visual:FindFirstChild("MainCoin")
+
+    if mainCoin and mainCoin:IsA("BasePart") then
+        return mainCoin
+    end
+
+    return nil
+end
+
+local function findNearestCoin()
+    local root = getRoot()
+    local map = findCurrentMap()
+    local container = map and map:FindFirstChild("CoinContainer")
+
+    if not root or not container then
+        return nil, nil, map
+    end
+
+    local nearestCoin
+    local nearestPart
+    local nearestDistance = math.huge
+
+    for _, coin in ipairs(container:GetChildren()) do
+        local coinPart = resolveCoinPart(coin)
+        if coinPart then
+            local distance = (root.Position - coinPart.Position).Magnitude
+            if distance < nearestDistance then
+                nearestDistance = distance
+                nearestCoin = coin
+                nearestPart = coinPart
+            end
+        end
+    end
+
+    return nearestCoin, nearestPart, map
+end
+
+local function clearTargetSelection()
+    if state.targetSelection then
+        state.targetSelection:Destroy()
+        state.targetSelection = nil
+    end
+end
+
+local function markTarget(part)
+    clearTargetSelection()
+
+    if not part then
+        return
+    end
+
+    local selection = Instance.new("SelectionBox")
+    selection.Adornee = part
+    selection.Color3 = Color3.fromRGB(255, 50, 50)
+    selection.LineThickness = 0.1
+    selection.SurfaceTransparency = 0.5
+    selection.SurfaceColor3 = Color3.fromRGB(255, 50, 50)
+    selection.Parent = CoreGui
+
+    state.targetSelection = selection
+end
+
+local function collectCoin(coin, coinPart)
+    -- Confirmed:
+    --   * nearest MainCoin is selected by distance
+    --   * coin has TouchInterest
+    --   * target gets a red SelectionBox
+    --
+    -- Unresolved:
+    --   The VM branch containing the exact movement/touch expression requires
+    --   live MM2 instances. Do not claim this placeholder is original behavior.
+
+    local root = getRoot()
+    if not root or not coin or not coinPart then
+        return false
+    end
+
+    markTarget(coinPart)
+
+    local touchPart = coinPart.Parent
+        and coinPart.Parent.Parent
+        and coinPart.Parent.Parent:FindFirstChild("TouchInterest")
+
+    if firetouchinterest and touchPart then
+        pcall(function()
+            firetouchinterest(root, coinPart, 0)
+            task.wait()
+            firetouchinterest(root, coinPart, 1)
+        end)
+        return true
+    end
+
+    return false
+end
+
+local function stopCollector()
+    state.roundActive = false
+
+    if state.collectorThread then
+        pcall(task.cancel, state.collectorThread)
+        state.collectorThread = nil
+    end
+
+    clearTargetSelection()
+end
+
+local function startCollector()
+    stopCollector()
+    state.roundActive = true
+
+    state.collectorThread = task.spawn(function()
+        while state.roundActive do
+            local coin, coinPart, map = findNearestCoin()
+            state.currentMap = map
+
+            if coin and coinPart then
+                collectCoin(coin, coinPart)
+            end
+
+            task.wait(0.2)
+        end
+    end)
+end
+
+local function getRequestFunction()
+    return request
+        or http_request
+        or (syn and syn.request)
+end
+
+local function serverHop()
+    if state.teleporting then
+        return
+    end
+
+    state.teleporting = true
+
+    local requestFunction = getRequestFunction()
+    if not requestFunction then
+        state.teleporting = false
+        warn("[Alu_X] No supported HTTP request function.")
+        return
+    end
+
+    local cursor = nil
+
+    repeat
+        local url = string.format(
+            "https://games.roblox.com/v1/games/%s/servers/Public?sortOrder=Asc&limit=100%s",
+            tostring(game.PlaceId),
+            cursor and ("&cursor=" .. cursor) or ""
+        )
+
+        local response = requestFunction({
+            Url = url,
+            Method = "GET",
+        })
+
+        local body = response and response.Body
+        local decoded = body and HttpService:JSONDecode(body)
+
+        if decoded and decoded.data then
+            for _, server in ipairs(decoded.data) do
+                if server.id ~= game.JobId and server.playing < server.maxPlayers then
+                    TeleportService:TeleportToPlaceInstance(
+                        game.PlaceId,
+                        server.id,
+                        LocalPlayer
+                    )
+                    return
+                end
+            end
+        end
+
+        cursor = decoded and decoded.nextPageCursor
+    until not cursor
+
+    state.teleporting = false
+end
+
+local function handleDeath()
+    local aliveTime = os.clock() - state.lastSpawnAt
+
+    print(string.format(
+        "[Alu_X] Died after %.1fs. Waiting for next round / teleport to lobby...",
+        aliveTime
+    ))
+
+    if aliveTime < 10 then
+        state.rapidDeathCount += 1
+    else
+        state.rapidDeathCount = 0
+    end
+
+    if state.rapidDeathCount >= 2 then
+        print("[Alu_X] Died quickly 2 times in a row (< 10s each), hopping to a new server...")
+        task.spawn(serverHop)
+    end
+end
+
+local function attachCharacter(character)
+    state.lastSpawnAt = os.clock()
+
+    local humanoid = character:WaitForChild("Humanoid")
+    character:WaitForChild("HumanoidRootPart")
+
+    humanoid.Died:Connect(handleDeath)
+end
+
+if LocalPlayer.Character then
+    task.spawn(attachCharacter, LocalPlayer.Character)
+end
+
+LocalPlayer.CharacterAdded:Connect(attachCharacter)
+
+LocalPlayer.Idled:Connect(function()
+    VirtualUser:CaptureController()
+    VirtualUser:ClickButton2(Vector2.new())
+    print("[Alu_X] Anti-AFK: simulated input to prevent idle kick")
+end)
+
+LocalPlayer.OnTeleport:Connect(function(teleportState)
+    if teleportState == Enum.TeleportState.Failed then
+        state.teleporting = false
+    end
+end)
+
+Players.PlayerRemoving:Connect(function()
+    -- A player-removal callback exists in the original payload.
+    -- Its exact role-dependent condition was not fully resolved.
+end)
+
+CoinCollected.OnClientEvent:Connect(function(...)
+    state.collected += 1
+end)
+
+KillEvent.OnClientEvent:Connect(function(...)
+    -- Monitored by the original payload.
+end)
+
+RoundStart.OnClientEvent:Connect(function(...)
+    startCollector()
+end)
+
+VictoryScreen.OnClientEvent:Connect(function(winner, result)
+    stopCollector()
+
+    print(string.format(
+        "[Alu_X] Round ended | Winner: %s (%s)",
+        tostring(winner),
+        tostring(result)
+    ))
+end)
+
+-- Minimal reconstruction of the observable overlay.
+local Overlay = Instance.new("ScreenGui")
+Overlay.Name = "AluX_ShopOverlay"
+Overlay.ResetOnSpawn = false
+Overlay.DisplayOrder = 9999
+Overlay.IgnoreGuiInset = true
+Overlay.Enabled = false
+Overlay.Parent = CoreGui
+
+local Backdrop = Instance.new("Frame")
+Backdrop.Size = UDim2.fromScale(1, 1)
+Backdrop.BackgroundColor3 = Color3.new(0, 0, 0)
+Backdrop.BorderSizePixel = 0
+Backdrop.Parent = Overlay
+
+local Card = Instance.new("Frame")
+Card.AnchorPoint = Vector2.new(0.5, 0.5)
+Card.Position = UDim2.fromScale(0.5, 0.5)
+Card.Size = UDim2.fromOffset(340, 470)
+Card.BackgroundColor3 = Color3.fromRGB(24, 24, 30)
+Card.BorderSizePixel = 0
+Card.Parent = Backdrop
+
+local CardCorner = Instance.new("UICorner")
+CardCorner.CornerRadius = UDim.new(0, 24)
+CardCorner.Parent = Card
+
+local RoleLabel = Instance.new("TextLabel")
+RoleLabel.BackgroundTransparency = 1
+RoleLabel.Text = "INNOCENT"
+RoleLabel.Font = Enum.Font.GothamBold
+RoleLabel.TextColor3 = Color3.fromRGB(120, 220, 120)
+RoleLabel.TextSize = 14
+RoleLabel.Parent = Card
+
+local function createStatLabel(text)
+    local label = Instance.new("TextLabel")
+    label.BackgroundTransparency = 1
+    label.Font = Enum.Font.GothamBold
+    label.TextColor3 = Color3.fromRGB(240, 240, 245)
+    label.TextSize = 14
+    label.Text = text
+    label.Parent = Card
+    return label
+end
+
+local CoinsLabel = createStatLabel("💰  Coins")
+local GemsLabel = createStatLabel("💎  Gems")
+local MapLabel = createStatLabel("🗺  Map")
+local ProgressLabel = createStatLabel("🪙  Coin Progress")
+
+local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+local crossPlatform = playerGui and playerGui:FindFirstChild("CrossPlatform")
+local nativeShop = crossPlatform and crossPlatform:FindFirstChild("Shop")
+
+if nativeShop then
+    nativeShop:GetPropertyChangedSignal("Visible"):Connect(function()
+        Overlay.Enabled = nativeShop.Visible
+    end)
+end
+
+print("[Alu_X] Loaded successfully!")
